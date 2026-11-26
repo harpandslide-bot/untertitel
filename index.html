@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Untertitel">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>Live-Untertitel</title>
+<style>
+  :root { --bg:#000; --fg:#fff; --dim:#ffd54a; --bar:#1b1b1b; --btn:#333; }
+  body.hell { --bg:#fff; --fg:#000; --dim:#a05a00; --bar:#e8e8e8; --btn:#cfcfcf; }
+  * { box-sizing:border-box; }
+  html,body { height:100%; margin:0; }
+  html { height:-webkit-fill-available; -webkit-text-size-adjust:100%; }
+  body { min-height:100dvh; height:100dvh; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); -webkit-tap-highlight-color:transparent; }
+  button, select { min-height:52px; touch-action:manipulation; -webkit-appearance:none; appearance:none; }
+  #text { -webkit-overflow-scrolling:touch; }
+  body { background:var(--bg); color:var(--fg); font-family:Arial, Helvetica, sans-serif; display:flex; flex-direction:column; }
+  #bar { display:flex; flex-wrap:wrap; gap:8px; padding:10px; background:var(--bar); align-items:center; }
+  button, select { font-size:20px; padding:10px 16px; border:0; border-radius:10px; background:var(--btn); color:var(--fg); cursor:pointer; }
+  #start { background:#1f9d3a; color:#fff; font-weight:bold; }
+  #start.an { background:#c62828; }
+  #status { margin-left:auto; font-size:18px; opacity:.8; }
+  #text { flex:1; overflow-y:auto; padding:24px; font-size:64px; line-height:1.3; font-weight:600; }
+  #text p { margin:0 0 .6em; }
+  #interim { color:var(--dim); }
+  #hint { padding:24px; font-size:28px; opacity:.8; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="start">🎤 Start</button>
+  <button id="minus">A−</button>
+  <button id="plus">A+</button>
+  <button id="theme">Hell/Dunkel</button>
+  <button id="clear">Löschen</button>
+  <select id="lang">
+    <option value="de-AT">Deutsch (Österreich)</option>
+    <option value="de-DE">Deutsch (Deutschland)</option>
+    <option value="de-CH">Deutsch (Schweiz)</option>
+  </select>
+  <span id="status">Bereit</span>
+</div>
+<div id="text"><div id="hint">Auf „Start“ drücken und dem Mikrofon erlauben. Alles Gesprochene erscheint dann hier als Text.</div></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const box = $('text'), startBtn = $('start'), status = $('status');
+let rec, running = false, size = +(localStorage.size || 64), wake;
+
+function applySize(){ box.style.fontSize = size + 'px'; localStorage.size = size; }
+applySize();
+$('plus').onclick = () => { size = Math.min(160, size + 8); applySize(); };
+$('minus').onclick = () => { size = Math.max(24, size - 8); applySize(); };
+$('theme').onclick = () => { document.body.classList.toggle('hell'); localStorage.hell = document.body.classList.contains('hell') ? 1 : ''; };
+if (localStorage.hell) document.body.classList.add('hell');
+$('lang').value = localStorage.lang || 'de-AT';
+$('lang').onchange = () => { localStorage.lang = $('lang').value; if (running) { stop(); start(); } };
+$('clear').onclick = () => { box.innerHTML = '<p id="interim"></p>'; };
+
+if (!SR) {
+  status.textContent = 'Browser nicht unterstützt – bitte Chrome oder Edge verwenden';
+  startBtn.disabled = true;
+}
+
+function ensureInterim(){
+  let el = $('interim');
+  if (!el) { box.innerHTML = ''; el = document.createElement('p'); el.id = 'interim'; box.appendChild(el); }
+  return el;
+}
+function addFinal(t){
+  const el = ensureInterim();
+  const p = document.createElement('p'); p.textContent = t.trim();
+  box.insertBefore(p, el);
+  while (box.children.length > 60) box.removeChild(box.firstChild);
+}
+function scrollEnd(){ box.scrollTop = box.scrollHeight; }
+
+function start(){
+  rec = new SR();
+  rec.lang = $('lang').value;
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.onresult = e => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) addFinal(r[0].transcript); else interim += r[0].transcript;
+    }
+    ensureInterim().textContent = interim;
+    scrollEnd();
+  };
+  rec.onstart = () => { status.textContent = '● Hört zu'; };
+  rec.onerror = e => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      status.textContent = 'Mikrofon nicht erlaubt'; running = false; setBtn();
+    } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
+      status.textContent = 'Fehler: ' + e.error;
+    }
+  };
+  rec.onend = () => { if (running) { try { rec.start(); } catch(_){} } else status.textContent = 'Gestoppt'; };
+  running = true; setBtn();
+  try { rec.start(); } catch(_){}
+  if (navigator.wakeLock) navigator.wakeLock.request('screen').then(w => wake = w).catch(()=>{});
+}
+function stop(){ running = false; setBtn(); try { rec.stop(); } catch(_){} if (wake) { wake.release(); wake = null; } }
+function setBtn(){ startBtn.textContent = running ? '⏹ Stopp' : '🎤 Start'; startBtn.classList.toggle('an', running); }
+startBtn.onclick = () => running ? stop() : start();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && running && navigator.wakeLock) navigator.wakeLock.request('screen').then(w => wake = w).catch(()=>{});
+});
+</script>
+</body>
+</html>
