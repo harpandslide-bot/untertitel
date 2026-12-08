@@ -49,51 +49,104 @@
 const $ = id => document.getElementById(id);
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const box = $('text'), startBtn = $('start'), status = $('status');
-let rec, running = false, size = +(localStorage.size || 64), wake;
+// Speicher, der auch im privaten Modus nicht abstürzt
+let store;
+try { store = window.localStorage; store.getItem('x'); } catch (_) { store = {}; }
+const S = {
+  get(k){ try { return store.getItem ? store.getItem(k) : store[k]; } catch(_) { return null; } },
+  set(k, v){ try { store.setItem ? store.setItem(k, v) : (store[k] = v); } catch(_) {} }
+};
+let rec, running = false, size = +(S.get('size') || 64), wake;
 
-function applySize(){ box.style.fontSize = size + 'px'; localStorage.size = size; }
+function applySize(){ box.style.fontSize = size + 'px'; S.set('size', size); }
 applySize();
 $('plus').onclick = () => { size = Math.min(160, size + 8); applySize(); };
 $('minus').onclick = () => { size = Math.max(24, size - 8); applySize(); };
-$('theme').onclick = () => { document.body.classList.toggle('hell'); localStorage.hell = document.body.classList.contains('hell') ? 1 : ''; };
-if (localStorage.hell) document.body.classList.add('hell');
-$('lang').value = localStorage.lang || 'de-AT';
-$('lang').onchange = () => { localStorage.lang = $('lang').value; if (running) { stop(); start(); } };
-$('clear').onclick = () => { box.innerHTML = '<p id="interim"></p>'; };
+$('theme').onclick = () => { document.body.classList.toggle('hell'); S.set('hell', document.body.classList.contains('hell') ? '1' : ''); };
+if (S.get('hell')) document.body.classList.add('hell');
+$('lang').value = S.get('lang') || 'de-AT';
+$('lang').onchange = () => { S.set('lang', $('lang').value); if (running) { stop(); start(); } };
+$('clear').onclick = () => { box.innerHTML = '<p id="interim"></p>'; sessionEls = []; lastCommitted = ''; };
 
 if (!SR) {
   status.textContent = 'Browser nicht unterstützt – bitte Chrome oder Edge verwenden';
   startBtn.disabled = true;
 }
 
+const isAndroid = /Android/i.test(navigator.userAgent);
+
 function ensureInterim(){
   let el = $('interim');
   if (!el) { box.innerHTML = ''; el = document.createElement('p'); el.id = 'interim'; box.appendChild(el); }
   return el;
 }
-function addFinal(t){
-  const el = ensureInterim();
-  const p = document.createElement('p'); p.textContent = t.trim();
-  box.insertBefore(p, el);
+function scrollEnd(){ box.scrollTop = box.scrollHeight; }
+
+// Vergleich ohne Groß/Klein, Satzzeichen und doppelte Leerzeichen
+function norm(t){ return t.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim(); }
+
+// Zeilen der laufenden Erkennungsrunde. Handys (v. a. Android) schicken die
+// Ergebnisse oft kumulativ ("Hallo", "Hallo wie", "Hallo wie geht's") –
+// deshalb wird bei jedem Ergebnis die ganze Runde neu aufgebaut statt angehängt.
+let sessionEls = [];
+let lastCommitted = '';
+
+function buildFinals(results){
+  const finals = [];
+  for (let i = 0; i < results.length; i++) {
+    if (!results[i].isFinal) continue;
+    const t = results[i][0].transcript.trim();
+    if (!t) continue;
+    const n = norm(t);
+    const prev = finals.length ? norm(finals[finals.length - 1]) : '';
+    if (prev && n.startsWith(prev)) finals[finals.length - 1] = t;   // erweitert die vorige Zeile
+    else if (prev && prev.startsWith(n)) continue;                    // schon enthalten
+    else finals.push(t);
+  }
+  // Erste Zeile nicht wiederholen, wenn sie schon in der vorigen Runde stand
+  if (finals.length && lastCommitted) {
+    const n0 = norm(finals[0]), lc = norm(lastCommitted);
+    if (n0 === lc || lc.endsWith(n0)) finals.shift();
+  }
+  return finals;
+}
+
+function renderSession(finals){
+  const interimEl = ensureInterim();
+  finals.forEach((t, k) => {
+    if (!sessionEls[k]) { sessionEls[k] = document.createElement('p'); box.insertBefore(sessionEls[k], interimEl); }
+    sessionEls[k].textContent = t;
+  });
+  while (sessionEls.length > finals.length) sessionEls.pop().remove();
   while (box.children.length > 60) box.removeChild(box.firstChild);
 }
-function scrollEnd(){ box.scrollTop = box.scrollHeight; }
+
+function commitSession(){
+  if (sessionEls.length) lastCommitted = sessionEls[sessionEls.length - 1].textContent;
+  sessionEls = [];
+}
 
 function start(){
   rec = new SR();
   rec.lang = $('lang').value;
-  rec.continuous = true;
+  rec.continuous = !isAndroid;   // Android: kurze Runden, verhindert Wiederholungen
   rec.interimResults = true;
   rec.onresult = e => {
+    const finals = buildFinals(e.results);
     let interim = '';
-    for (let i = e.resultIndex; i < e.results.length; i++) {
-      const r = e.results[i];
-      if (r.isFinal) addFinal(r[0].transcript); else interim += r[0].transcript;
+    for (let i = 0; i < e.results.length; i++) {
+      if (!e.results[i].isFinal) interim = e.results[i][0].transcript.trim();
     }
+    // Vorschau kürzen, wenn sie den schon festen Text wiederholt
+    const lastFinal = finals.length ? finals[finals.length - 1] : lastCommitted;
+    if (interim && lastFinal && norm(interim).startsWith(norm(lastFinal))) {
+      interim = interim.slice(Math.min(interim.length, lastFinal.length)).trim();
+    }
+    renderSession(finals);
     ensureInterim().textContent = interim;
     scrollEnd();
   };
-  rec.onstart = () => { status.textContent = '● Hört zu'; };
+  rec.onstart = () => { commitSession(); status.textContent = '● Hört zu'; };
   rec.onerror = e => {
     if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
       status.textContent = 'Mikrofon nicht erlaubt'; running = false; setBtn();
