@@ -36,6 +36,7 @@
   <button id="plus">A+</button>
   <button id="theme">Hell/Dunkel</button>
   <button id="clear">Löschen</button>
+  <button id="keybtn">🔑</button>
   <select id="lang">
     <option value="de-AT">Deutsch (Österreich)</option>
     <option value="de-DE">Deutsch (Deutschland)</option>
@@ -68,10 +69,7 @@ $('lang').value = S.get('lang') || 'de-AT';
 $('lang').onchange = () => { S.set('lang', $('lang').value); if (running) { stop(); start(); } };
 $('clear').onclick = () => { box.innerHTML = '<p id="interim"></p>'; sessionEls = []; lastCommitted = ''; };
 
-if (!SR) {
-  status.textContent = 'Browser nicht unterstützt – bitte Chrome oder Edge verwenden';
-  startBtn.disabled = true;
-}
+if (S.get('dgkey')) status.textContent = 'Bereit (Deepgram)';
 
 const isAndroid = /Android/i.test(navigator.userAgent);
 
@@ -126,7 +124,95 @@ function commitSession(){
   sessionEls = [];
 }
 
+/* ===== Bessere Erkennung: Deepgram (Streaming), wenn ein Schlüssel gespeichert ist ===== */
+const KEY = 'dgkey';
+let ws, ac, mic, node, dgText = '', dgInterim = '', dgOpened = false, dgFails = 0, dgRetry;
+
+function dgShow(){ ensureInterim().textContent = (dgText + ' ' + dgInterim).trim(); scrollEnd(); }
+function dgCommit(){
+  if (!dgText) return;
+  const el = ensureInterim(), p = document.createElement('p');
+  p.textContent = dgText; box.insertBefore(p, el); dgText = '';
+  while (box.children.length > 60) box.removeChild(box.firstChild);
+}
+
+async function startDG(key){
+  running = true; setBtn(); dgFails = 0; status.textContent = 'Verbinde …';
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  } catch (_) { status.textContent = 'Mikrofon nicht erlaubt'; running = false; setBtn(); return; }
+  try {
+    ac = new (window.AudioContext || window.webkitAudioContext)();
+    await ac.resume();
+    const code = "class P extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c){const o=new Int16Array(c.length);for(let k=0;k<c.length;k++){const s=Math.max(-1,Math.min(1,c[k]));o[k]=s<0?s*32768:s*32767;}this.port.postMessage(o.buffer,[o.buffer]);}return true;}}registerProcessor('pcm',P);";
+    await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'application/javascript' })));
+    node = new AudioWorkletNode(ac, 'pcm');
+    ac.createMediaStreamSource(mic).connect(node);
+  } catch (_) { status.textContent = 'Audio nicht möglich – Browser-Erkennung nutzen'; stop(); return; }
+  openDG(key);
+}
+
+function openDG(key){
+  if (!running) return;
+  dgOpened = false;
+  const lang = $('lang').value.slice(0, 2);   // de
+  ws = new WebSocket('wss://api.deepgram.com/v1/listen?model=nova-3&language=' + lang +
+    '&encoding=linear16&sample_rate=' + ac.sampleRate + '&channels=1&interim_results=true&smart_format=true&endpointing=500', ['token', key]);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    dgOpened = true; dgFails = 0; status.textContent = '● Hört zu (Deepgram)';
+    node.port.onmessage = e => { if (ws && ws.readyState === 1) ws.send(e.data); };
+  };
+  ws.onmessage = ev => {
+    let d; try { d = JSON.parse(ev.data); } catch (_) { return; }
+    if (d.type !== 'Results') return;
+    const alt = d.channel && d.channel.alternatives && d.channel.alternatives[0];
+    const t = alt && alt.transcript ? alt.transcript.trim() : '';
+    if (d.is_final) {
+      if (t) dgText += (dgText ? ' ' : '') + t;
+      dgInterim = '';
+      if (d.speech_final || dgText.length > 180) dgCommit();
+    } else dgInterim = t;
+    dgShow();
+  };
+  ws.onclose = () => {
+    node && (node.port.onmessage = null);
+    if (!running) return;
+    dgFails = dgOpened ? 0 : dgFails + 1;
+    if (dgFails >= 3) { status.textContent = 'Verbindung/Schlüssel fehlerhaft'; stop(); return; }
+    status.textContent = 'Verbinde neu …';
+    dgRetry = setTimeout(() => openDG(key), 1000);
+  };
+}
+
+function stopDG(){
+  clearTimeout(dgRetry);
+  try { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'CloseStream' })); ws && ws.close(); } catch (_) {}
+  ws = null;
+  try { mic && mic.getTracks().forEach(t => t.stop()); } catch (_) {}
+  try { ac && ac.close(); } catch (_) {}
+  mic = ac = node = null;
+  dgCommit(); dgInterim = '';
+}
+
 function start(){
+  const key = (S.get(KEY) || '').trim();
+  if (key) { startDG(key); requestWake(); return; }
+  if (!SR) { status.textContent = 'Browser nicht unterstützt – Chrome/Edge/Safari nutzen oder Schlüssel eintragen'; return; }
+  startBrowser();
+}
+function requestWake(){ if (navigator.wakeLock) navigator.wakeLock.request('screen').then(w => wake = w).catch(()=>{}); }
+
+$('keybtn').onclick = () => {
+  const cur = S.get(KEY) || '';
+  const k = prompt('Deepgram-Schlüssel einfügen (für die bessere Erkennung).\nLeer lassen und OK = zurück zur Browser-Erkennung.', cur);
+  if (k === null) return;
+  S.set(KEY, k.trim());
+  status.textContent = k.trim() ? 'Schlüssel gespeichert' : 'Browser-Erkennung';
+  if (running) { stop(); start(); }
+};
+
+function startBrowser(){
   rec = new SR();
   rec.lang = $('lang').value;
   rec.continuous = !isAndroid;   // Android: kurze Runden, verhindert Wiederholungen
@@ -159,7 +245,12 @@ function start(){
   try { rec.start(); } catch(_){}
   if (navigator.wakeLock) navigator.wakeLock.request('screen').then(w => wake = w).catch(()=>{});
 }
-function stop(){ running = false; setBtn(); try { rec.stop(); } catch(_){} if (wake) { wake.release(); wake = null; } }
+function stop(){
+  running = false; setBtn();
+  try { rec && rec.stop(); } catch(_){}
+  stopDG();
+  if (wake) { wake.release(); wake = null; }
+}
 function setBtn(){ startBtn.textContent = running ? '⏹ Stopp' : '🎤 Start'; startBtn.classList.toggle('an', running); }
 startBtn.onclick = () => running ? stop() : start();
 document.addEventListener('visibilitychange', () => {
