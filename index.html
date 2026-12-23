@@ -183,7 +183,7 @@ function openDG(key){
   dgOpened = false;
   const lang = $('lang').value.slice(0, 2);   // de
   ws = new WebSocket('wss://api.deepgram.com/v1/listen?model=nova-3&language=' + lang +
-    '&encoding=linear16&sample_rate=' + ac.sampleRate + '&channels=1&interim_results=true&smart_format=true&endpointing=500', ['token', key]);
+    '&encoding=linear16&sample_rate=' + ac.sampleRate + '&channels=1&interim_results=true&smart_format=true&endpointing=300', ['token', key]);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     dgOpened = true; dgFails = 0; status.textContent = '● Hört zu (Deepgram)';
@@ -247,7 +247,10 @@ function startBrowser(){
     const finals = buildFinals(e.results);
     let interim = '';
     for (let i = 0; i < e.results.length; i++) {
-      if (!e.results[i].isFinal) interim = e.results[i][0].transcript.trim();
+      if (e.results[i].isFinal) continue;
+      // Chrome teilt die Vorschau oft in mehrere Stücke: alle zeigen, Wiederholtes ersetzen
+      const t = e.results[i][0].transcript.trim();
+      interim = !interim || norm(t).startsWith(norm(interim)) ? t : interim + ' ' + t;
     }
     // Vorschau kürzen, wenn sie den schon festen Text wiederholt
     const lastFinal = finals.length ? finals[finals.length - 1] : lastCommitted;
