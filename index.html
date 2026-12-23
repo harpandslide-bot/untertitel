@@ -109,11 +109,37 @@ function buildFinals(results){
   return finals;
 }
 
+  // Fragezeichen: erkennt typische deutsche Fragen am Satzbau (ohne Tonfall)
+  const F_VOR = /^(und|aber|also|na|ja|nein|du|so|ok|okay|hallo|hey|papa|mama|opa|oma|sag|mal|bitte|denn)$/;
+  const F_WORT = /^(wer|wen|wem|wessen|was|wann|wo|wie|wieso|warum|weshalb|weswegen|woher|wohin|womit|wofür|wovon|worüber|worauf|woran|wodurch|wozu|wieviel|welche[rsnm]?)$/;
+  const F_SUBJ = /^(ich|du|er|sie|es|wir|ihr|man|das|der|die|dein|deine|mein|meine)$/;
+  const F_VERB = /^(ist|sind|war|waren|hat|habe|hab|haben|hatte|hatten|hätte|hätten|kann|können|könnte|könnten|soll|sollen|sollte|sollten|darf|dürfen|dürfte|will|wollen|muss|müssen|wird|werden|würde|würden|möchte|möchten|gibt|geht|kommt|stimmt|braucht|brauchen|wissen|kennen)$/;
+  function istFrage(satz) {
+    let w = satz.toLowerCase().replace(/[^\p{L}\p{N}\s']/gu, ' ').trim().split(/\s+/);
+    // Nachgestellt: "Schönes Wetter, oder"
+    if (w.length > 2 && (/^(oder|gell|gö)$/.test(w[w.length - 1]) || /nicht wahr$/.test(w.join(' ')))) return true;
+    while (w.length > 2 && F_VOR.test(w[0])) w = w.slice(1);
+    const [a, b = ''] = w;
+    // "Wann kommst du" ja, "Was du sagst, stimmt" nein
+    if (F_WORT.test(a)) return !F_SUBJ.test(b);
+    if (/^(geht's|gibt's|ist's|stimmt's)$/.test(a)) return true;
+    if (b === 'du') return /st$|^(weißt|musst|lässt|isst)$/.test(a);
+    if (b === 'ihr') return /t$|^(seid)$/.test(a);
+    return F_VERB.test(a) && (F_SUBJ.test(b) || /^(jemand|noch|schon|alles|heute|morgen|dir|ihnen|euch)$/.test(b));
+  }
+  // Setzt "?" bei fertigen Sätzen; der letzte Satz ohne Satzzeichen erst, wenn fertig = true
+  function fragezeichen(text, fertig) {
+    return text.replace(/(\s*)(.+?)([.!?…]+(?=\s|$)|$)/gsu, (alles, vor, satz, ende) => {
+      if (ende ? ende !== '.' : !fertig) return alles;
+      return istFrage(satz) ? vor + satz.replace(/[\s,]+$/, '') + '?' : alles;
+    });
+  }
+
 function renderSession(finals){
   const interimEl = ensureInterim();
   finals.forEach((t, k) => {
     if (!sessionEls[k]) { sessionEls[k] = document.createElement('p'); box.insertBefore(sessionEls[k], interimEl); }
-    sessionEls[k].textContent = t;
+    sessionEls[k].textContent = fragezeichen(t, true);
   });
   while (sessionEls.length > finals.length) sessionEls.pop().remove();
   while (box.children.length > 60) box.removeChild(box.firstChild);
@@ -129,10 +155,10 @@ const KEY = 'dgkey';
 let ws, ac, mic, node, dgText = '', dgInterim = '', dgOpened = false, dgFails = 0, dgRetry;
 
 function dgShow(){ ensureInterim().textContent = (dgText + ' ' + dgInterim).trim(); scrollEnd(); }
-function dgCommit(){
+function dgCommit(fertig = true){
   if (!dgText) return;
   const el = ensureInterim(), p = document.createElement('p');
-  p.textContent = dgText; box.insertBefore(p, el); dgText = '';
+  p.textContent = fragezeichen(dgText, fertig); box.insertBefore(p, el); dgText = '';
   while (box.children.length > 60) box.removeChild(box.firstChild);
 }
 
@@ -171,7 +197,7 @@ function openDG(key){
     if (d.is_final) {
       if (t) dgText += (dgText ? ' ' : '') + t;
       dgInterim = '';
-      if (d.speech_final || dgText.length > 180) dgCommit();
+      if (d.speech_final || dgText.length > 180) dgCommit(!!d.speech_final);
     } else dgInterim = t;
     dgShow();
   };
