@@ -26,6 +26,9 @@
   #text { flex:1; overflow-y:auto; padding:24px; font-size:64px; line-height:1.3; font-weight:600; }
   #text p { margin:0 0 .6em; }
   #interim { color:var(--dim); }
+  /* Farben je Sprecher (nur mit Deepgram); Gelb bleibt der Vorschau vorbehalten */
+  .s0 { color:#fff; } .s1 { color:#5cd6ff; } .s2 { color:#7dff8a; } .s3 { color:#ff9de0; } .s4 { color:#ff8f8f; } .s5 { color:#c4b0ff; }
+  .hell .s0 { color:#000; } .hell .s1 { color:#0058c9; } .hell .s2 { color:#1a7a2e; } .hell .s3 { color:#b0127b; } .hell .s4 { color:#c00020; } .hell .s5 { color:#6236c9; }
   #hint { padding:24px; font-size:28px; opacity:.8; }
 </style>
 </head>
@@ -67,7 +70,7 @@ $('theme').onclick = () => { document.body.classList.toggle('hell'); S.set('hell
 if (S.get('hell')) document.body.classList.add('hell');
 $('lang').value = S.get('lang') || 'de-AT';
 $('lang').onchange = () => { S.set('lang', $('lang').value); if (running) { stop(); start(); } };
-$('clear').onclick = () => { box.innerHTML = '<p id="interim"></p>'; sessionEls = []; lastCommitted = ''; };
+$('clear').onclick = () => { box.innerHTML = '<p id="interim"></p>'; sessionEls = []; lastCommitted = ''; dgRuns = []; dgInterim = ''; };
 
 if (S.get('dgkey')) status.textContent = 'Bereit (Deepgram)';
 
@@ -152,14 +155,46 @@ function commitSession(){
 
 /* ===== Bessere Erkennung: Deepgram (Streaming), wenn ein Schlüssel gespeichert ist ===== */
 const KEY = 'dgkey';
-let ws, ac, mic, node, dgText = '', dgInterim = '', dgOpened = false, dgFails = 0, dgRetry;
+let ws, ac, mic, node, dgRuns = [], dgInterim = '', dgOpened = false, dgFails = 0, dgRetry, dgLast = 0;
 
-function dgShow(){ ensureInterim().textContent = (dgText + ' ' + dgInterim).trim(); scrollEnd(); }
-function dgCommit(fertig = true){
-  if (!dgText) return;
-  const el = ensureInterim(), p = document.createElement('p');
-  p.textContent = fragezeichen(dgText, fertig); box.insertBefore(p, el); dgText = '';
-  while (box.children.length > 60) box.removeChild(box.firstChild);
+function dgShow(){ ensureInterim().textContent = (dgRuns.map(r => r.t).join(' ') + ' ' + dgInterim).trim(); scrollEnd(); }
+
+// Fasst die Wörter zu Abschnitten je Sprecher zusammen: [{ s: Sprecher, t: Text, n: Wörter }]
+function nachSprecher(alt){
+  const runs = [];
+  const add = (s, t, n) => {
+    const l = runs[runs.length - 1];
+    if (l && l.s === s) { l.t += ' ' + t; l.n += n; } else runs.push({ s, t, n });
+  };
+  const words = alt.words || [];
+  if (!words.length) return [{ s: dgLast, t: alt.transcript.trim(), n: 1 }];
+  let s = dgLast;
+  for (const w of words) { if (Number.isInteger(w.speaker)) s = w.speaker; add(s, w.punctuated_word || w.word, 1); }
+  // Ein einzelnes Wort mitten im Satz eines anderen ist fast immer falsch zugeordnet
+  const roh = runs.splice(0);
+  roh.forEach((r, i) => {
+    const a = roh[i - 1], b = roh[i + 1];
+    add(r.n === 1 && a && b && a.s === b.s && !/[.!?…]$/.test(a.t) ? a.s : r.s, r.t, r.n);
+  });
+  return runs;
+}
+function dgAdd(alt){
+  for (const r of nachSprecher(alt)) {
+    const l = dgRuns[dgRuns.length - 1];
+    if (l && l.s === r.s) l.t += ' ' + r.t; else dgRuns.push(r);
+    dgLast = r.s;
+  }
+}
+// Jeder Abschnitt wird ein eigener Absatz in der Farbe des Sprechers; offen = letzten noch behalten
+function dgCommit(fertig = true, offen = false){
+  const el = ensureInterim();
+  while (dgRuns.length > (offen ? 1 : 0)) {
+    const r = dgRuns.shift(), p = document.createElement('p');
+    p.className = 's' + r.s % 6;
+    p.textContent = fragezeichen(r.t, fertig || dgRuns.length > 0);
+    box.insertBefore(p, el);
+  }
+  while (box.children.length > 200) box.removeChild(box.firstChild);
 }
 
 async function startDG(key){
@@ -183,7 +218,7 @@ function openDG(key){
   dgOpened = false;
   const lang = $('lang').value.slice(0, 2);   // de
   ws = new WebSocket('wss://api.deepgram.com/v1/listen?model=nova-3&language=' + lang +
-    '&encoding=linear16&sample_rate=' + ac.sampleRate + '&channels=1&interim_results=true&smart_format=true&endpointing=300', ['token', key]);
+    '&encoding=linear16&sample_rate=' + ac.sampleRate + '&channels=1&interim_results=true&smart_format=true&endpointing=300&diarize_model=latest', ['token', key]);
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     dgOpened = true; dgFails = 0; status.textContent = '● Hört zu (Deepgram)';
@@ -195,9 +230,10 @@ function openDG(key){
     const alt = d.channel && d.channel.alternatives && d.channel.alternatives[0];
     const t = alt && alt.transcript ? alt.transcript.trim() : '';
     if (d.is_final) {
-      if (t) dgText += (dgText ? ' ' : '') + t;
+      if (t) dgAdd(alt);
       dgInterim = '';
-      if (d.speech_final || dgText.length > 180) dgCommit(!!d.speech_final);
+      if (d.speech_final || (dgRuns.length && dgRuns[dgRuns.length - 1].t.length > 180)) dgCommit(!!d.speech_final);
+      else dgCommit(true, true);   // Sprecherwechsel: Text des vorigen Sprechers gleich fest anzeigen
     } else dgInterim = t;
     dgShow();
   };
@@ -217,8 +253,12 @@ function stopDG(){
   ws = null;
   try { mic && mic.getTracks().forEach(t => t.stop()); } catch (_) {}
   try { ac && ac.close(); } catch (_) {}
+  if (ac) {
+    if (dgInterim) dgAdd({ transcript: dgInterim });   // letzte Vorschau nicht verlieren
+    dgInterim = ''; dgCommit(); dgShow();
+    if (status.textContent.startsWith('●')) status.textContent = 'Gestoppt';
+  }
   mic = ac = node = null;
-  dgCommit(); dgInterim = '';
 }
 
 function start(){
@@ -231,7 +271,7 @@ function requestWake(){ if (navigator.wakeLock) navigator.wakeLock.request('scre
 
 $('keybtn').onclick = () => {
   const cur = S.get(KEY) || '';
-  const k = prompt('Deepgram-Schlüssel einfügen (für die bessere Erkennung).\nLeer lassen und OK = zurück zur Browser-Erkennung.', cur);
+  const k = prompt('Deepgram-Schlüssel einfügen (für die bessere Erkennung und Farben je Sprecher).\nLeer lassen und OK = zurück zur Browser-Erkennung.', cur);
   if (k === null) return;
   S.set(KEY, k.trim());
   status.textContent = k.trim() ? 'Schlüssel gespeichert' : 'Browser-Erkennung';
